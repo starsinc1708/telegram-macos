@@ -1,4 +1,4 @@
-name: Loom native validation availability
+name: Loom native UI baseline
 on:
   push:
     branches:
@@ -8,7 +8,7 @@ permissions:
 jobs:
   mac-native:
     runs-on: macos-26-intel
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - name: Check native environment and exact public Loom baseline
         shell: bash
@@ -21,8 +21,8 @@ jobs:
           swift --version
           git init -q loom-baseline
           cd loom-baseline
-          git fetch --quiet --depth=1 https://github.com/TelegramMessenger/Loom.git ad57cd8a47e3f3386ae2c2779a6399ef744f68f3
+          git fetch --quiet --depth=1 https://github.com/TelegramMessenger/Loom.git aee0f2dc779e8b875625a5560fb0f5f337f9317a
           git checkout --quiet --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = ad57cd8a47e3f3386ae2c2779a6399ef744f68f3
+          test "$(git rev-parse HEAD)" = aee0f2dc779e8b875625a5560fb0f5f337f9317a
           swift package dump-package >/dev/null
-          swift build --target LoomGeometry -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
+          swift test --jobs 3 --filter 'HostTextActionTests|TextMorphTests|SliderDirectionTests' -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
