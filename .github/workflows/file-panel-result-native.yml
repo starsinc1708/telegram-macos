@@ -1,0 +1,261 @@
+name: Native file panel shared result validation
+on:
+  push:
+    branches: [validation/file-panel-result-native-20261225]
+    paths: [.github/workflows/file-panel-result-native.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'starsinc1708/telegram-macos'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - name: Prepare Windows checkout
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git config --global core.symlinks true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 45e11ce31d726311985a2b8d3af3e8feffa4899b
+          persist-credentials: false
+      - name: Install official Swift 6.4.4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://download.swift.org/swift-6.4.4-release/windows10/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-windows10.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'swift-6.4.4.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          Get-FileHash -Algorithm SHA256 $exe
+          $sig = Get-AuthenticodeSignature $exe
+          Write-Host "Installer signature: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { throw 'Official Swift installer signature did not validate' }
+          $log = Join-Path $env:RUNNER_TEMP 'swift-install.log'
+          $p = Start-Process -FilePath $exe -Wait -PassThru -Verb RunAs -ArgumentList @('/quiet','/log',$log,'OptionsInstallAssertsToolchain=0','OptionsInstallNoAssertsToolchain=1')
+          if ($p.ExitCode -notin @(0,3010)) { throw "Swift installer failed: $($p.ExitCode)" }
+          $paths = @()
+          foreach ($scope in @('Machine','User')) {
+            $paths += ([Environment]::GetEnvironmentVariable('Path',$scope) -split ';' | Where-Object { $_ -and (Test-Path $_) })
+            $sdk = [Environment]::GetEnvironmentVariable('SDKROOT',$scope)
+            if ($sdk) { $env:SDKROOT = $sdk; "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+          $swiftPath = Join-Path $env:LOCALAPPDATA 'Programs\Swift\Toolchains\6.4.4+NoAsserts\usr\bin'
+          foreach ($name in @('swift.exe','swiftc.exe','swift-frontend.exe')) {
+            if (-not (Test-Path (Join-Path $swiftPath $name))) { throw "Missing official NoAsserts binary: $name" }
+          }
+          $sdk = Join-Path $env:LOCALAPPDATA 'Programs\Swift\Platforms\6.4.4\Windows.platform\Developer\SDKs\Windows.sdk'
+          if (-not (Test-Path $sdk)) { throw 'Official Swift Windows SDK is missing' }
+          $env:SDKROOT = $sdk
+          "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $activePaths = @($swiftPath; ($paths | Where-Object { $_ -ne $swiftPath } | Select-Object -Unique))
+          $env:Path = "$($activePaths -join ';');$env:Path"
+          [Array]::Reverse($activePaths)
+          $activePaths | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($name in @('swift','swiftc','swift-frontend')) {
+            $selected = (Get-Command $name -ErrorAction Stop).Source
+            Write-Host "$name : $selected"
+            if ($selected -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]') { throw "Wrong compiler binary: $selected" }
+          }
+          $version = swift --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Host $version
+          if (($version -join ' ') -notmatch 'Swift version 6\.4\.4') { throw 'Unexpected Swift version' }
+      - name: Verify SwiftPM toolchain before engine staging
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($name in @('swift','swiftc','swift-frontend')) {
+            $selected = (Get-Command $name -ErrorAction Stop).Source
+            Write-Host "$name : $selected"
+            if ($selected -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]') { throw "Wrong compiler binary: $selected" }
+          }
+          Write-Host "SDKROOT: $env:SDKROOT"
+          swift --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $probe = Join-Path $env:RUNNER_TEMP 'swiftpm-toolchain-probe'
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          @'
+          // swift-tools-version: 5.5
+          import PackageDescription
+          let package = Package(name: "ToolchainProbe")
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Package.swift')
+          swift package --package-path $probe dump-package
+          if ($LASTEXITCODE) { throw 'SwiftPM manifest toolchain smoke failed before real engine staging' }
+      - name: Verify native XCTest executable discovery and execution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $probe = Join-Path $env:RUNNER_TEMP 'native-xctest-probe'
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $probe 'Tests/NativeProbeTests') | Out-Null
+          @'
+          // swift-tools-version: 5.5
+          import PackageDescription
+          let package = Package(name: "NativeProbe", targets: [.testTarget(name: "NativeProbeTests")])
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Package.swift')
+          @'
+          import XCTest
+          final class NativeProbeTests: XCTestCase {
+              func testNativeExecution() { XCTAssertEqual(2 + 2, 4) }
+          }
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Tests/NativeProbeTests/NativeProbeTests.swift')
+          $sdkBin = Join-Path $env:SDKROOT 'usr/bin'
+          $xctest = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs/Swift') -Recurse -Filter XCTest.dll -File | Select-Object -ExpandProperty DirectoryName -Unique
+          $runtime = @($sdkBin; $xctest) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          foreach ($dir in $runtime) {
+            Write-Host "Swift runtime directory: $dir"
+            $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:Path = "$dir;$env:Path"
+          }
+          swift build --build-tests --package-path $probe -j 2
+          if ($LASTEXITCODE) { throw 'XCTest probe build failed' }
+          swift test list --skip-build --package-path $probe *> "$probe/list.log"
+          $listCode = $LASTEXITCODE
+          Get-Content "$probe/list.log"
+          swift test --skip-build --package-path $probe *> "$probe/run.log"
+          $testCode = $LASTEXITCODE
+          Get-Content "$probe/run.log"
+          if ($listCode -or $testCode -or !(Select-String -Quiet -Path "$probe/list.log" -Pattern 'NativeProbeTests\.NativeProbeTests/testNativeExecution') -or !(Select-String -Quiet -Path "$probe/run.log" -Pattern 'testNativeExecution.*passed')) { throw 'Actual XCTest discovery or execution failed before engine staging' }
+      - name: Baseline and candidate focused native file panel tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $base = '45e11ce31d726311985a2b8d3af3e8feffa4899b'
+          $candidate = 'e729cdb0858cc0058d29404c3355637f841e50ce'
+          if ((git rev-parse HEAD).Trim() -ne $base) { throw 'Unexpected baseline SHA' }
+          $package = 'packages/PlatformServices'
+          $scratch = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'panelbuild'
+          $logDir = Join-Path $env:RUNNER_TEMP 'native-panel'
+          New-Item -ItemType Directory -Force $logDir | Out-Null
+          $filter = 'WindowsFileDialogTests|WindowsFilePanelsTests'
+          $flags = @('--skip-build','--package-path',$package,'--scratch-path',$scratch,'-Xcxx','-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH')
+          foreach ($rev in @('base','candidate')) {
+            if ($rev -eq 'candidate') {
+              git fetch --depth=1 https://github.com/starsinc1708/telegram-macos.git $candidate
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              git checkout --detach FETCH_HEAD
+              if ($LASTEXITCODE -or (git rev-parse HEAD).Trim() -ne $candidate) { throw 'Unexpected candidate SHA' }
+            }
+            swift build --build-tests --package-path $package --scratch-path $scratch -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -j 2
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            swift test @flags --filter $filter *> "$logDir/$rev-focused.log"
+            $code = $LASTEXITCODE
+            Get-Content "$logDir/$rev-focused.log"
+            if ($code) { throw "$rev focused native tests failed: $code" }
+            swift test @flags *> "$logDir/$rev-full.log"
+            $code = $LASTEXITCODE
+            Write-Host "$rev whole package code: $code"
+            $code | Set-Content "$logDir/$rev-code"
+            Get-Content "$logDir/$rev-full.log" -Tail 30
+          }
+          $env:PANEL_LOGS = $logDir
+          $verify = @'
+          import collections, os, pathlib, re
+          root = pathlib.Path(os.environ["PANEL_LOGS"])
+          def read(name):
+              return re.sub(r"\x1b\[[0-9;]*m", "", (root/name).read_text(encoding="utf-8-sig", errors="replace"))
+          def results(name):
+              return [(c.rsplit(".",1)[-1],m,s) for c,m,s in re.findall(r"""Test Case ['"](?:-\[)?([\w.]+)[. ](test\w+)\]?['"] (passed|failed|skipped)\b""", read(name))]
+          for rev in ("base","candidate"):
+              focused = results(rev+"-focused.log")
+              assert len(focused) == 25 and all(s == "passed" for c,m,s in focused), (rev,focused)
+              assert collections.Counter(c for c,m,s in focused) == {"WindowsFileDialogTests":17,"WindowsFilePanelsTests":8}, focused
+              full = results(rev+"-full.log")
+              assert full, "No actual full suite XCTest methods observed"
+              print(rev,"focused",len(focused),"full",len(full),"statuses",collections.Counter(s for c,m,s in full))
+              print(rev,"full nonpass",[(c,m,s) for c,m,s in full if s!="passed"])
+          a=results("base-full.log"); b=results("candidate-full.log")
+          assert collections.Counter((c,m) for c,m,s in a)==collections.Counter((c,m) for c,m,s in b), "Full suite method coverage differs"
+          assert collections.Counter((c,m,s) for c,m,s in a if s != "passed")==collections.Counter((c,m,s) for c,m,s in b if s != "passed"), "Full suite nonpass set differs: inspect native logs"
+          assert int(read("base-code").strip()) == int(read("candidate-code").strip()), "Full suite exit status differs"
+          print("Native Windows focused 25/25 before and after; full method coverage and non-pass identities equal. A same baseline failure is not a successful full suite.")
+          '@
+          $verify | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26-intel]
+    if: github.repository == 'starsinc1708/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 45e11ce31d726311985a2b8d3af3e8feffa4899b
+          persist-credentials: false
+      - name: Native compiler and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            if [[ -d /Applications/Xcode_26.2.app ]]; then sudo xcode-select --switch /Applications/Xcode_26.2.app; fi
+            xcodebuild -version
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libfontconfig1-dev libfreetype6-dev zlib1g-dev
+          fi
+          swift --version
+          df -h .
+      - name: Baseline and candidate native package tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=45e11ce31d726311985a2b8d3af3e8feffa4899b
+          candidate=e729cdb0858cc0058d29404c3355637f841e50ce
+          test "$(git rev-parse HEAD)" = "$base"
+          package=packages/PlatformServices
+          scratch="$RUNNER_TEMP/panelbuild"
+          logdir="$RUNNER_TEMP/native-panel"
+          mkdir -p "$logdir"
+          filter='PortalFileChooserTests|PortalFilePanelsTests|WindowsFileDialogTests|WindowsFilePanelsTests'
+          for rev in base candidate; do
+            if [[ "$rev" == candidate ]]; then
+              git fetch --depth=1 https://github.com/starsinc1708/telegram-macos.git "$candidate"
+              git checkout --detach FETCH_HEAD
+              test "$(git rev-parse HEAD)" = "$candidate"
+            fi
+            swift build --build-tests --package-path "$package" --scratch-path "$scratch" -j 2
+            swift test --skip-build --package-path "$package" --scratch-path "$scratch" --filter "$filter" > "$logdir/$rev-focused.log" 2>&1 || { cat "$logdir/$rev-focused.log"; exit 1; }
+            cat "$logdir/$rev-focused.log"
+            code=0
+            swift test --skip-build --package-path "$package" --scratch-path "$scratch" > "$logdir/$rev-full.log" 2>&1 || code=$?
+            echo "$code" > "$logdir/$rev-code"
+            echo "$rev whole package code: $code"
+            tail -30 "$logdir/$rev-full.log"
+          done
+          PANEL_LOGS="$logdir" python3 - <<'PY'
+          import collections, os, pathlib, re
+          root = pathlib.Path(os.environ["PANEL_LOGS"])
+          def read(name):
+              return re.sub(r"\x1b\[[0-9;]*m", "", (root/name).read_text(encoding="utf-8-sig", errors="replace"))
+          def results(name):
+              return [(c.rsplit(".",1)[-1],m,s) for c,m,s in re.findall(r"""Test Case ['"](?:-\[)?([\w.]+)[. ](test\w+)\]?['"] (passed|failed|skipped)\b""", read(name))]
+          for rev in ("base","candidate"):
+              focused = results(rev+"-focused.log")
+              assert len(focused) == 45 and all(s == "passed" for c,m,s in focused), (rev,focused)
+              assert collections.Counter(c for c,m,s in focused) == {"PortalFileChooserTests":13,"PortalFilePanelsTests":8,"WindowsFileDialogTests":17,"WindowsFilePanelsTests":7}, focused
+              full = results(rev+"-full.log")
+              assert full, "No actual full suite XCTest methods observed"
+              print(rev,"focused",len(focused),"full",len(full),"statuses",collections.Counter(s for c,m,s in full))
+              print(rev,"full nonpass",[(c,m,s) for c,m,s in full if s!="passed"])
+          a=results("base-full.log"); b=results("candidate-full.log")
+          assert collections.Counter((c,m) for c,m,s in a)==collections.Counter((c,m) for c,m,s in b), "Full suite method coverage differs"
+          assert collections.Counter((c,m,s) for c,m,s in a if s != "passed")==collections.Counter((c,m,s) for c,m,s in b if s != "passed"), "Full suite nonpass set differs: inspect logs"
+          assert int(read("base-code").strip()) == int(read("candidate-code").strip()), "Full suite exit status differs"
+          print("Native focused 45/45 before and after; full method coverage and non-pass identities equal. A same baseline failure is not a successful full suite.")
+          PY
