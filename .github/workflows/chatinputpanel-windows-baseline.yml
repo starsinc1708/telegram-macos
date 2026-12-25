@@ -15,12 +15,15 @@ jobs:
         shell: pwsh
     env:
       CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
       RUSTUP_TOOLCHAIN: '1.100.1'
     steps:
       - name: Prepare Windows checkout
         run: |
           $ErrorActionPreference = 'Stop'
           git config --global core.longpaths true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git config --global core.autocrlf false
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git config --global core.symlinks true
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -40,7 +43,7 @@ jobs:
           Write-Host "Installer signature: $($sig.Status)"
           if ($sig.Status -ne 'Valid') { throw 'Official Swift installer signature did not validate' }
           $log = Join-Path $env:RUNNER_TEMP 'swift-install.log'
-          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('/quiet','/log',$log,'OptionsInstallAssertsToolchain=0','OptionsInstallNoAssertsToolchain=1')
+          $p = Start-Process -FilePath $exe -Wait -PassThru -Verb RunAs -ArgumentList @('/quiet','/log',$log)
           if ($p.ExitCode -notin @(0,3010)) { throw "Swift installer failed: $($p.ExitCode)" }
           $paths = @()
           foreach ($scope in @('Machine','User')) {
@@ -48,14 +51,33 @@ jobs:
             $sdk = [Environment]::GetEnvironmentVariable('SDKROOT',$scope)
             if ($sdk) { $env:SDKROOT = $sdk; "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
           }
-          $swiftPath = $paths | Where-Object { Test-Path (Join-Path $_ 'swift.exe') } | Select-Object -First 1
-          if (-not $swiftPath) { throw 'Swift installer did not expose a swift.exe directory in Path' }
-          $swiftPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $env:Path = "$swiftPath;$($env:Path);$($paths -join ';')"
+          $swiftPath = $paths | Where-Object { $_ -match '6\.4\.4' -and (Test-Path (Join-Path $_ 'swift.exe')) } | Select-Object -First 1
+          if (-not $swiftPath) { throw 'Swift installer did not expose a Swift 6.4.4 directory in Path' }
+          $activePaths = @($swiftPath; ($paths | Where-Object { $_ -ne $swiftPath } | Select-Object -Unique))
+          $env:Path = "$($activePaths -join ';');$env:Path"
+          [Array]::Reverse($activePaths)
+          $activePaths | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Selected compiler: $((Get-Command swift).Source)"
           $version = swift --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Write-Host $version
           if (($version -join ' ') -notmatch 'Swift version 6\.4\.4') { throw 'Unexpected Swift version' }
+      - name: Verify SwiftPM toolchain before engine staging
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Write-Host "Swift: $((Get-Command swift).Source)"
+          swift --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $probe = Join-Path $env:RUNNER_TEMP 'swiftpm-toolchain-probe'
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          @'
+          // swift-tools-version: 5.5
+          import PackageDescription
+          let package = Package(name: "ToolchainProbe")
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Package.swift')
+          swift package --package-path $probe dump-package
+          if ($LASTEXITCODE) { throw 'SwiftPM manifest toolchain smoke failed before real engine staging' }
       - name: Exact public sources
         run: |
           $ErrorActionPreference = 'Stop'
@@ -84,10 +106,11 @@ jobs:
       - name: Stage and build the real native engine
         run: |
           $ErrorActionPreference = 'Stop'
-          $engine = (Join-Path $env:RUNNER_TEMP 'engine').Replace('\','/')
+          $engine = (Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'cpengine').Replace('\','/')
           python -B tools/engine/stage.py $engine
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "TELEGRAM_ENGINE=$engine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CLIENT_NATIVE_LIBRARY=$engine/native/target/release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Push-Location "$engine/native"
           try {
             cargo build --release --locked -j 4
@@ -98,7 +121,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $package = 'packages/ChatInputPanel'
-          $scratch = Join-Path $env:RUNNER_TEMP 'panel-build'
+          $scratch = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'cpbuild'
           $json = swift package --package-path $package describe --type json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $graph = ($json -join "`n") | ConvertFrom-Json
@@ -116,7 +139,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $package = 'packages/ChatInputPanel'
-          $scratch = Join-Path $env:RUNNER_TEMP 'panel-build'
+          $scratch = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'cpbuild'
           $flags = @('--skip-build','--package-path',$package,'--scratch-path',$scratch,'-Xcxx','-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH','--disable-index-store')
           $discovery = swift test list @flags
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
