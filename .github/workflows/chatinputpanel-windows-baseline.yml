@@ -1,0 +1,159 @@
+name: ChatInputPanel Windows whole-package baseline
+on:
+  push:
+    branches: [validation/chatinputpanel-windows-20261225]
+    paths: [.github/workflows/chatinputpanel-windows-baseline.yml]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.repository == 'starsinc1708/telegram-macos'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - name: Prepare Windows checkout
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git config --global core.symlinks true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 38f434dca715648e33f893c585f59ca65dbbe8c9
+          persist-credentials: false
+      - name: Install official Swift 6.4.4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://download.swift.org/swift-6.4.4-release/windows10/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-windows10.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'swift-6.4.4.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          Get-FileHash -Algorithm SHA256 $exe
+          $sig = Get-AuthenticodeSignature $exe
+          Write-Host "Installer signature: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { throw 'Official Swift installer signature did not validate' }
+          $log = Join-Path $env:RUNNER_TEMP 'swift-install.log'
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('/quiet','/log',$log,'OptionsInstallAssertsToolchain=0','OptionsInstallNoAssertsToolchain=1')
+          if ($p.ExitCode -notin @(0,3010)) { throw "Swift installer failed: $($p.ExitCode)" }
+          $paths = @()
+          foreach ($scope in @('Machine','User')) {
+            $paths += ([Environment]::GetEnvironmentVariable('Path',$scope) -split ';' | Where-Object { $_ -and (Test-Path $_) })
+            $sdk = [Environment]::GetEnvironmentVariable('SDKROOT',$scope)
+            if ($sdk) { $env:SDKROOT = $sdk; "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+          $swiftPath = $paths | Where-Object { Test-Path (Join-Path $_ 'swift.exe') } | Select-Object -First 1
+          if (-not $swiftPath) { throw 'Swift installer did not expose a swift.exe directory in Path' }
+          $swiftPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$swiftPath;$($env:Path);$($paths -join ';')"
+          $version = swift --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Host $version
+          if (($version -join ' ') -notmatch 'Swift version 6\.4\.4') { throw 'Unexpected Swift version' }
+      - name: Exact public sources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check { if ($LASTEXITCODE) { throw "Native command failed: $LASTEXITCODE" } }
+          if ((git rev-parse HEAD).Trim() -ne '38f434dca715648e33f893c585f59ca65dbbe8c9') { throw 'Unexpected app SHA' }
+          git config submodule.packages/Loom.url https://github.com/TelegramMessenger/Loom.git
+          Check
+          git submodule update --init -- packages/Loom
+          Check
+          if ((git -C packages/Loom rev-parse HEAD).Trim() -ne 'c8683cc932569fc94c31a28aedd119992290dd78') { throw 'Unexpected Loom pin' }
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          Check
+          git -C submodules/telegram-ios checkout --detach d97259c9d03100d284a1a1fe1da3428795872cfc
+          Check
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+          Check
+          if ((git -C submodules/telegram-ios rev-parse HEAD).Trim() -ne 'd97259c9d03100d284a1a1fe1da3428795872cfc') { throw 'Unexpected iOS SHA' }
+          if ((git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD).Trim() -ne '21baadcd1cf22e088d8310c0d86767efb5abff77') { throw 'Unexpected engine SHA' }
+          rustup toolchain install 1.100.1 --profile minimal
+          Check
+          rustc --version
+          Check
+          cargo --version
+          Check
+          Get-PSDrive C,D -ErrorAction SilentlyContinue | Select-Object Name,Used,Free
+      - name: Stage and build the real native engine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $engine = (Join-Path $env:RUNNER_TEMP 'engine').Replace('\','/')
+          python -B tools/engine/stage.py $engine
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TELEGRAM_ENGINE=$engine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Push-Location "$engine/native"
+          try {
+            cargo build --release --locked -j 4
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          Get-PSDrive C,D -ErrorAction SilentlyContinue | Select-Object Name,Used,Free
+      - name: Build the whole ChatInputPanel package and every test target
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'packages/ChatInputPanel'
+          $scratch = Join-Path $env:RUNNER_TEMP 'panel-build'
+          $json = swift package --package-path $package describe --type json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $graph = ($json -join "`n") | ConvertFrom-Json
+          foreach ($name in @('ChatInputPanel','ChatDictation')) {
+            if ($name -notin $graph.products.name) { throw "Missing whole product: $name" }
+          }
+          foreach ($name in @('ChatInputPanel','ChatDictation','ChatInputPanelTests','ChatDictationTests')) {
+            if ($name -notin $graph.targets.name) { throw "Missing whole target: $name" }
+          }
+          Write-Host 'Both real products and both test targets are present.'
+          swift build --build-tests --package-path $package --scratch-path $scratch -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store -j 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-PSDrive C,D -ErrorAction SilentlyContinue | Select-Object Name,Used,Free
+      - name: Discover and execute all 25 declared tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'packages/ChatInputPanel'
+          $scratch = Join-Path $env:RUNNER_TEMP 'panel-build'
+          $flags = @('--skip-build','--package-path',$package,'--scratch-path',$scratch,'-Xcxx','-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH','--disable-index-store')
+          $discovery = swift test list @flags
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $discovery | ForEach-Object { Write-Host $_ }
+          $expected = @{
+            'ChatInputPanelTests.ChatInputDictationTextTests' = 2
+            'ChatInputPanelTests.ChatRichTextProfileButtonTests' = 3
+            'ChatInputPanelTests.ChatSecretRichTextTests' = 8
+            'ChatDictationTests.ChatDictationEngineTests' = 6
+            'ChatDictationTests.ChatDictationPCMTests' = 3
+            'ChatDictationTests.ChatInputDictationTextTests' = 2
+            'ChatDictationTests.ChatRecordedAudioNativeTranscriptionTests' = 1
+          }
+          $found = @{}
+          foreach ($line in $discovery) {
+            if ($line -match '^\s*(Chat(?:InputPanel|Dictation)Tests\.[A-Za-z0-9_]+)/[A-Za-z0-9_]+\s*$') {
+              $found[$Matches[1]] = 1 + [int]$found[$Matches[1]]
+            }
+          }
+          foreach ($class in $expected.Keys) {
+            if ($found[$class] -ne $expected[$class]) { throw "Unexpected discovery count for ${class}: $($found[$class]) versus $($expected[$class])" }
+          }
+          if (($found.Values | Measure-Object -Sum).Sum -ne 25) { throw 'Expected exactly 25 XCTest test methods across both modules' }
+          $total = 0
+          foreach ($class in ($expected.Keys | Sort-Object)) {
+            Write-Host "Testing $class ($($expected[$class]) methods)"
+            $log = swift test @flags --filter "$class/" 2>&1 | Tee-Object -Variable lines
+            $code = $LASTEXITCODE
+            $log | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) { throw "XCTest failed in $class, exit $code" }
+            $summary = ($lines -join "`n")
+            if ($summary -match 'Executed\s+\d+\s+tests?,\s+with\s+[1-9]\d*\s+failures?' -or $summary -match '(?i)\b[1-9]\d*\s+tests? skipped') { throw "Failed or skipped XCTest in $class" }
+            $count = [regex]::Matches($summary,'Executed\s+(\d+)\s+tests?,\s+with\s+0\s+failures?') | ForEach-Object { [int]$_.Groups[1].Value } | Measure-Object -Maximum
+            if ($count.Maximum -ne $expected[$class]) { throw "XCTest result count mismatch in ${class}: $($count.Maximum)" }
+            $total += [int]$count.Maximum
+          }
+          if ($total -ne 25) { throw "Expected 25 successful tests, got $total" }
+          Write-Host "ChatInputPanel full baseline: $total/25 tests passed."
+          git diff --exit-code -- tools/lint-linux.baseline.json tools/test-linux-packages.json packages/ChatInputPanel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
