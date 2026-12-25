@@ -14,17 +14,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: TelegramMessenger/telegram-macos
-          ref: 45e11ce31d726311985a2b8d3af3e8feffa4899b
+          ref: 219f65fbaa5122578aadaf3d241ed08b9c9e79ab
           persist-credentials: false
       - name: Materialize exact public dependency manifests
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "45e11ce31d726311985a2b8d3af3e8feffa4899b"
+          test "$(git rev-parse HEAD)" = "219f65fbaa5122578aadaf3d241ed08b9c9e79ab"
           git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 -- packages/Loom tools/agent-harness
           git submodule status packages/Loom tools/agent-harness
-          test "$(git -C packages/Loom rev-parse HEAD)" = "2f937cd393fc6c60fe5b44897e75e08e717b80ac"
-          test "$(git -C tools/agent-harness rev-parse HEAD)" = "f780baafd3a8a3a650ea7763d68de0058f640b03"
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          test "$(git -C tools/agent-harness rev-parse HEAD)" = "$(git ls-tree HEAD tools/agent-harness | awk '{print $3}')"
       - name: Baseline and candidate full lints
         shell: bash
         run: |
@@ -33,9 +33,11 @@ jobs:
           mkdir -p "$out"
           for version in base candidate; do
             if [[ "$version" = "candidate" ]]; then
-              git fetch --depth=1 https://github.com/starsinc1708/telegram-macos.git e729cdb0858cc0058d29404c3355637f841e50ce
-              git checkout --detach FETCH_HEAD
-              test "$(git rev-parse HEAD)" = "e729cdb0858cc0058d29404c3355637f841e50ce"
+              git fetch --depth=2 https://github.com/starsinc1708/telegram-macos.git e729cdb0858cc0058d29404c3355637f841e50ce
+              test "$(git rev-parse FETCH_HEAD)" = "e729cdb0858cc0058d29404c3355637f841e50ce"
+              git diff --binary FETCH_HEAD^ FETCH_HEAD | git apply --index
+              test "$(git diff --cached --name-only | wc -l)" = 4
+              echo "Exact fresh baseline + verified patch tree $(git write-tree)"
             fi
             for name in lint-deps lint-platform-gates lint-portable lint-swift-size; do
               code=0
