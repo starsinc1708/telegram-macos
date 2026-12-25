@@ -1,0 +1,51 @@
+name: File panel full repository lints
+on:
+  push:
+    branches: [validation/file-panel-result-lints-20261225]
+    paths: [.github/workflows/file-panel-result-lints.yml]
+permissions:
+  contents: read
+jobs:
+  lints:
+    if: github.repository == 'starsinc1708/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 45e11ce31d726311985a2b8d3af3e8feffa4899b
+          persist-credentials: false
+      - name: Materialize exact public dependency manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "45e11ce31d726311985a2b8d3af3e8feffa4899b"
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          git submodule status packages/Loom tools/agent-harness
+          test "$(git -C packages/Loom rev-parse HEAD)" = "2f937cd393fc6c60fe5b44897e75e08e717b80ac"
+          test "$(git -C tools/agent-harness rev-parse HEAD)" = "f780baafd3a8a3a650ea7763d68de0058f640b03"
+      - name: Baseline and candidate full lints
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/panel-lints"
+          mkdir -p "$out"
+          for version in base candidate; do
+            if [[ "$version" = "candidate" ]]; then
+              git fetch --depth=1 https://github.com/starsinc1708/telegram-macos.git e729cdb0858cc0058d29404c3355637f841e50ce
+              git checkout --detach FETCH_HEAD
+              test "$(git rev-parse HEAD)" = "e729cdb0858cc0058d29404c3355637f841e50ce"
+            fi
+            for name in lint-deps lint-platform-gates lint-portable lint-swift-size; do
+              code=0
+              python3 -B "tools/$name" --ci > "$out/$version-$name.log" 2>&1 || code=$?
+              echo "$version $name exit $code"
+              echo "$code" > "$out/$version-$name.code"
+              cat "$out/$version-$name.log"
+            done
+          done
+          for name in lint-deps lint-platform-gates lint-portable lint-swift-size; do
+            test "$(cat "$out/base-$name.code")" = 0
+            test "$(cat "$out/candidate-$name.code")" = 0
+          done
