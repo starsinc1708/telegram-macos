@@ -1,0 +1,27 @@
+name: Loom native validation availability
+on:
+  push:
+    branches:
+      - validation/loom-controls-native-smoke-20261225
+permissions:
+  contents: read
+jobs:
+  mac-native:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check native environment and exact public Loom baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+          git init -q loom-baseline
+          cd loom-baseline
+          git fetch --quiet --depth=1 https://github.com/TelegramMessenger/Loom.git ad57cd8a47e3f3386ae2c2779a6399ef744f68f3
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = ad57cd8a47e3f3386ae2c2779a6399ef744f68f3
+          swift package dump-package >/dev/null
+          swift build --target LoomGeometry -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
