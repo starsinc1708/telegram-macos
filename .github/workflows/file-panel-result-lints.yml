@@ -14,13 +14,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: TelegramMessenger/telegram-macos
-          ref: 4f64578aa147ec003e26730d1157058523a6af15
+          ref: 8c20522bca791408cc23d9a56b79fd18127eed7c
           persist-credentials: false
       - name: Materialize exact public dependency manifests
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "4f64578aa147ec003e26730d1157058523a6af15"
+          test "$(git rev-parse HEAD)" = "8c20522bca791408cc23d9a56b79fd18127eed7c"
           git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 -- packages/Loom tools/agent-harness
           git submodule status packages/Loom tools/agent-harness
           test "$(git -C packages/Loom rev-parse HEAD)" = "$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
