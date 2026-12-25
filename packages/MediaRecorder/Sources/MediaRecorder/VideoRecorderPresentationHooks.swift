@@ -13,18 +13,14 @@ public struct VideoRecorderPresentationHooks {
     ) -> LoomScreenModal?
 
     public let present: Present
-    public let closeModal: () -> Void
     public let currentModal: () -> LoomScreenModal?
 
-    public init(present: @escaping Present, closeModal: @escaping () -> Void, currentModal: @escaping () -> LoomScreenModal?) {
+    public init(present: @escaping Present = { _, _, _, _, _ in nil }, currentModal: @escaping () -> LoomScreenModal? = { nil }) {
         self.present = present
-        self.closeModal = closeModal
         self.currentModal = currentModal
     }
 
-    public static var shared = VideoRecorderPresentationHooks(
-        present: { _, _, _, _, _ in nil },
-        closeModal: {},
-        currentModal: { nil }
-    )
+    public func closeModal() { currentModal()?.close() }
+
+    public static var shared = VideoRecorderPresentationHooks()
 }

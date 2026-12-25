@@ -410,36 +410,40 @@ final class AccountMediaTests: XCTestCase {
         let environment = LoomUIEnvironment { LoomUIContext(theme: .light, localize: { $0 }) }
         let context = StartContext(Self.account, shared: Self.shared, window: PortableWindow(size: CGSize(width: 800, height: 600)), environment: environment)
         let state = ChatRecordingVideoState(context: context, liveUpload: false, autohold: false)
-        var opened: [LoomScreenModal] = [], values: [String: Any] = [:], finish: ((Value) -> Void)?, resets = 0
+        final class CloseProbe: LoomScreenModal {
+            var closeCount = 0
+            override func close(animationType: ModalAnimationCloseBehaviour) { closeCount += 1 }
+        }
+        var values: [String: Any] = [:], finish: ((Value) -> Void)?, resets = 0
         let hooks = videoRecorderPresentationHooks { _, native, onResult in
             (values, finish) = (native, onResult)
-            opened.append(LoomScreens.controller("sessions.renamedevice", environment: environment, account: self) as! LoomScreenModal)
-            return opened.last
+            return try? CloseProbe(LoomScreenController(.binary(Document(nodes: [Node(kind: .text)]).encoded()), environment: environment))
         }
         XCTAssertNil(hooks.currentModal())
+        hooks.closeModal()
 
-        let first = hooks.present(context, state, { _ in }, { _, _ in }, { resets += 1 })
-        XCTAssertNotNil(first)
+        let first = try XCTUnwrap(hooks.present(context, state, { _ in }, { _, _ in }, { resets += 1 }) as? CloseProbe)
         XCTAssertTrue(hooks.currentModal() === first)
         XCTAssertTrue(values["recording"] as? ChatRecordingVideoState === state)
-        XCTAssertNotNil(values["send"])
-        XCTAssertNotNil(values["sendRecorded"])
+        XCTAssertEqual(Set(values.keys), Set(["recording", "send", "sendRecorded"]))
 
         finish?("stopped")
         XCTAssertEqual(resets, 0)
         finish?("cancelled")
         XCTAssertEqual(resets, 1)
 
-        let second = hooks.present(context, state, { _ in }, nil, {})
+        let second = try XCTUnwrap(hooks.present(context, state, { _ in }, nil, {}) as? CloseProbe)
         XCTAssertTrue(hooks.currentModal() === second)
         XCTAssertFalse(first === second)
         XCTAssertNil(values["sendRecorded"])
+        hooks.closeModal()
+        XCTAssertEqual([first.closeCount, second.closeCount], [0, 1])
     }
 
     func testTheStartInstallsTheRecorder() throws {
         let usual = VideoRecorderPresentationHooks.shared
         defer { VideoRecorderPresentationHooks.shared = usual }
-        VideoRecorderPresentationHooks.shared = VideoRecorderPresentationHooks(present: { _, _, _, _, _ in nil }, closeModal: { XCTFail("the default is still there") }, currentModal: { nil })
+        VideoRecorderPresentationHooks.shared = VideoRecorderPresentationHooks(currentModal: { XCTFail("the default is still there"); return nil })
 
         AppHooks.install()
         VideoRecorderPresentationHooks.shared.closeModal()

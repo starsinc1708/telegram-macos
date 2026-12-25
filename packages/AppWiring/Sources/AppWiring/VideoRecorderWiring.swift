@@ -15,7 +15,6 @@ public func videoRecorderPresentationHooks(
             if let modal { current = modal }
             return modal
         },
-        closeModal: { current?.close() },
         currentModal: { current }
     )
 }
