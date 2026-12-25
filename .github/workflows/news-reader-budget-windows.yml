@@ -1,0 +1,282 @@
+name: NewsUI Windows six millisecond reader budget baseline
+on:
+  push:
+    branches: [validation/news-reader-budget-windows-20261225]
+    paths: [.github/workflows/news-reader-budget-windows.yml]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.repository == 'starsinc1708/telegram-macos'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - name: Prepare Windows checkout
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git config --global core.symlinks true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ae01f1d308426f69954a9c782a104ddeec57d856
+          persist-credentials: false
+      - name: Install official Swift 6.4.4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://download.swift.org/swift-6.4.4-release/windows10/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-windows10.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'swift-6.4.4.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          Get-FileHash -Algorithm SHA256 $exe
+          $sig = Get-AuthenticodeSignature $exe
+          Write-Host "Installer signature: $($sig.Status)"
+          if ($sig.Status -ne 'Valid') { throw 'Official Swift installer signature did not validate' }
+          $log = Join-Path $env:RUNNER_TEMP 'swift-install.log'
+          $p = Start-Process -FilePath $exe -Wait -PassThru -Verb RunAs -ArgumentList @('/quiet','/log',$log,'OptionsInstallAssertsToolchain=0','OptionsInstallNoAssertsToolchain=1')
+          if ($p.ExitCode -notin @(0,3010)) { throw "Swift installer failed: $($p.ExitCode)" }
+          $paths = @()
+          foreach ($scope in @('Machine','User')) {
+            $paths += ([Environment]::GetEnvironmentVariable('Path',$scope) -split ';' | Where-Object { $_ -and (Test-Path $_) })
+            $sdk = [Environment]::GetEnvironmentVariable('SDKROOT',$scope)
+            if ($sdk) { $env:SDKROOT = $sdk; "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+          $swiftPath = Join-Path $env:LOCALAPPDATA 'Programs\Swift\Toolchains\6.4.4+NoAsserts\usr\bin'
+          foreach ($name in @('swift.exe','swiftc.exe','swift-frontend.exe')) {
+            if (-not (Test-Path (Join-Path $swiftPath $name))) { throw "Missing official NoAsserts binary: $name" }
+          }
+          $sdk = Join-Path $env:LOCALAPPDATA 'Programs\Swift\Platforms\6.4.4\Windows.platform\Developer\SDKs\Windows.sdk'
+          if (-not (Test-Path $sdk)) { throw 'Official Swift Windows SDK is missing' }
+          $env:SDKROOT = $sdk
+          "SDKROOT=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $activePaths = @($swiftPath; ($paths | Where-Object { $_ -ne $swiftPath } | Select-Object -Unique))
+          $env:Path = "$($activePaths -join ';');$env:Path"
+          [Array]::Reverse($activePaths)
+          $activePaths | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($name in @('swift','swiftc','swift-frontend')) {
+            $selected = (Get-Command $name -ErrorAction Stop).Source
+            Write-Host "$name : $selected"
+            if ($selected -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]') { throw "Wrong compiler binary: $selected" }
+          }
+          $version = swift --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Host $version
+          if (($version -join ' ') -notmatch 'Swift version 6\.4\.4') { throw 'Unexpected Swift version' }
+      - name: Verify SwiftPM toolchain before engine staging
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($name in @('swift','swiftc','swift-frontend')) {
+            $selected = (Get-Command $name -ErrorAction Stop).Source
+            Write-Host "$name : $selected"
+            if ($selected -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]') { throw "Wrong compiler binary: $selected" }
+          }
+          Write-Host "SDKROOT: $env:SDKROOT"
+          swift --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $probe = Join-Path $env:RUNNER_TEMP 'swiftpm-toolchain-probe'
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          @'
+          // swift-tools-version: 5.5
+          import PackageDescription
+          let package = Package(name: "ToolchainProbe")
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Package.swift')
+          swift package --package-path $probe dump-package
+          if ($LASTEXITCODE) { throw 'SwiftPM manifest toolchain smoke failed before real engine staging' }
+      - name: Verify native XCTest executable discovery and execution
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $probe = Join-Path $env:RUNNER_TEMP 'native-xctest-probe'
+          New-Item -ItemType Directory -Force $probe | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $probe 'Tests/NativeProbeTests') | Out-Null
+          @'
+          // swift-tools-version: 5.5
+          import PackageDescription
+          let package = Package(name: "NativeProbe", targets: [.testTarget(name: "NativeProbeTests")])
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Package.swift')
+          @'
+          import XCTest
+          final class NativeProbeTests: XCTestCase {
+              func testNativeExecution() { XCTAssertEqual(2 + 2, 4) }
+          }
+          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $probe 'Tests/NativeProbeTests/NativeProbeTests.swift')
+          $sdkBin = Join-Path $env:SDKROOT 'usr/bin'
+          $xctest = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs/Swift') -Recurse -Filter XCTest.dll -File | Select-Object -ExpandProperty DirectoryName -Unique
+          $runtime = @($sdkBin; $xctest) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          foreach ($dir in $runtime) {
+            Write-Host "Swift runtime directory: $dir"
+            $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:Path = "$dir;$env:Path"
+          }
+          swift build --build-tests --package-path $probe -j 2
+          if ($LASTEXITCODE) { throw 'XCTest probe build failed' }
+          swift test list --skip-build --package-path $probe *> "$probe/list.log"
+          $listCode = $LASTEXITCODE
+          Get-Content "$probe/list.log"
+          swift test --skip-build --package-path $probe *> "$probe/run.log"
+          $testCode = $LASTEXITCODE
+          Get-Content "$probe/run.log"
+          if ($listCode -or $testCode -or !(Select-String -Quiet -Path "$probe/list.log" -Pattern 'NativeProbeTests\.NativeProbeTests/testNativeExecution') -or !(Select-String -Quiet -Path "$probe/run.log" -Pattern 'testNativeExecution.*passed')) { throw 'Actual XCTest discovery or execution failed before engine staging' }
+      - name: Exact public sources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check { if ($LASTEXITCODE) { throw "Native command failed: $LASTEXITCODE" } }
+          if ((git rev-parse HEAD).Trim() -ne 'ae01f1d308426f69954a9c782a104ddeec57d856') { throw 'Unexpected app SHA' }
+          git config submodule.packages/Loom.url https://github.com/TelegramMessenger/Loom.git
+          Check
+          git submodule update --init -- packages/Loom
+          Check
+          if ((git -C packages/Loom rev-parse HEAD).Trim() -ne '2f937cd393fc6c60fe5b44897e75e08e717b80ac') { throw 'Unexpected Loom pin' }
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          Check
+          git -C submodules/telegram-ios checkout --detach d97259c9d03100d284a1a1fe1da3428795872cfc
+          Check
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+          Check
+          if ((git -C submodules/telegram-ios rev-parse HEAD).Trim() -ne 'd97259c9d03100d284a1a1fe1da3428795872cfc') { throw 'Unexpected iOS SHA' }
+          if ((git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD).Trim() -ne '21baadcd1cf22e088d8310c0d86767efb5abff77') { throw 'Unexpected engine SHA' }
+          rustup toolchain install 1.100.1 --profile minimal
+          Check
+          rustc --version
+          Check
+          cargo --version
+          Check
+          Get-PSDrive C,D -ErrorAction SilentlyContinue | Select-Object Name,Used,Free
+      - name: Stage and build the real native engine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $engine = (Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'newsengine').Replace('\','/')
+          python -B tools/engine/stage.py $engine
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TELEGRAM_ENGINE=$engine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CLIENT_NATIVE_LIBRARY=$engine/native/target/release" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $engine "native/target/release") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Push-Location "$engine/native"
+          try {
+            cargo build --release --locked -j 4
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          Get-PSDrive C,D -ErrorAction SilentlyContinue | Select-Object Name,Used,Free
+      - name: Add an isolated diagnostic regression test without modifying production sources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patchTest = @'
+          from pathlib import Path
+          p = Path("packages/NewsUI/Tests/NewsUITests/NewsReaderPreparerTests.swift")
+          original = p.read_text(encoding="utf-8")
+          assert original.count("import Foundation\n") == 1
+          assert original.count("    func testASupersededPassReturnsNothing() throws {") == 1
+          new_test = r"""
+          
+              func testShadowPreparationUsesItsSixMillisecondBudget() throws {
+                  let band = NewsReaderBand(anchor: "post4", visible: [], screen: 800)
+                  for attempt in 0..<12 {
+                      var shadowing = false
+                      var rows: [(start: Double, end: Double, coarse: Double)] = []
+                      let preparer = NewsReaderPreparer(generation: Atomic(value: 0), makeRow: { entry, size in
+                          if shadowing {
+                              let start = PlatformClock.now
+                              while PlatformClock.now - start < 0.002 {}
+                              rows.append((start, PlatformClock.now, ProcessInfo.processInfo.systemUptime))
+                          }
+                          return FixedRow(size, stableId: entry.stableId, height: 100)
+                      })
+                      _ = try XCTUnwrap(preparer.prepare(Self.entries(8), appearance: appAppearance, feed: 0, priority: NewsReaderPriority(), band: band, initialSize: Self.size))
+                      preparer.noteMerged(.expanded)
+                      shadowing = true
+                      let tick = ProcessInfo.processInfo.systemUptime
+                      let timeout = PlatformClock.now + 0.1
+                      while ProcessInfo.processInfo.systemUptime == tick && PlatformClock.now < timeout {}
+                      let coarseStart = ProcessInfo.processInfo.systemUptime
+                      let start = PlatformClock.now
+                      let first = preparer.prepareOtherMode(band: band, budget: 0.006, initialSize: Self.size)
+                      let wallMs = (PlatformClock.now - start) * 1000
+                      let firstRow = try XCTUnwrap(rows.first)
+                      let lastRow = try XCTUnwrap(rows.last)
+                      print("budget trial \(attempt) measured \(first.measured) pending \(first.pending) reportedMs \(first.ms) actualMs \(wallMs) coarseDeltaAtRow4 \(rows.count >= 4 ? (rows[3].coarse - coarseStart)*1000 : -1)")
+                      XCTAssertEqual([first.measured, first.pending, first.rows], [4, 4, 4])
+                      XCTAssertGreaterThanOrEqual(first.ms + 0.2, (lastRow.end - firstRow.start) * 1000)
+                      XCTAssertLessThanOrEqual(first.ms, wallMs + 0.2)
+                      let second = preparer.prepareOtherMode(band: band, budget: 0.006, initialSize: Self.size)
+                      XCTAssertEqual([second.measured, second.pending, second.rows], [4, 0, 8])
+                  }
+              }
+          """
+          text = original.replace("import Foundation\n", "import Foundation\nimport PlatformServices\n", 1)
+          text = text.replace("    func testASupersededPassReturnsNothing() throws {", new_test + "    func testASupersededPassReturnsNothing() throws {", 1)
+          p.write_text(text, encoding="utf-8", newline="\n")
+          '@
+          $patchTest | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $changed = @(git diff --name-only -- packages/NewsUI)
+          if ($changed.Count -ne 1 -or $changed[0] -ne 'packages/NewsUI/Tests/NewsUITests/NewsReaderPreparerTests.swift') { throw "Unexpected baseline changes: $changed" }
+          git diff --stat
+      - name: Build the real NewsUI package and both test targets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'packages/NewsUI'
+          $scratch = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'newsbuild'
+          $json = swift package --package-path $package describe --type json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $graph = ($json -join "`n") | ConvertFrom-Json
+          if ('NewsUI' -notin $graph.products.name) { throw 'Missing whole product NewsUI' }
+          foreach ($name in @('NewsUI','NewsRules','NewsUITests','NewsRulesTests')) {
+            if ($name -notin $graph.targets.name) { throw "Missing whole target: $name" }
+          }
+          swift build --build-tests --package-path $package --scratch-path $scratch -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -j 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Discover and execute all tests against unchanged production source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $package = 'packages/NewsUI'
+          $scratch = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'newsbuild'
+          $flags = @('--skip-build','--package-path',$package,'--scratch-path',$scratch,'-Xcxx','-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH')
+          $logDir = Join-Path $env:RUNNER_TEMP 'news-budget-tests'
+          New-Item -ItemType Directory -Force $logDir | Out-Null
+          swift test list @flags *> "$logDir/list.log"
+          $listCode = $LASTEXITCODE
+          Get-Content "$logDir/list.log"
+          swift test @flags *> "$logDir/run.log"
+          $testCode = $LASTEXITCODE
+          Get-Content "$logDir/run.log"
+          if ($listCode) { throw "Native XCTest discovery failed: $listCode" }
+          $env:NEWS_LOGS = $logDir
+          $env:NEWS_TEST_CODE = "$testCode"
+          $verify = @'
+          import collections, os, pathlib, re
+          root = pathlib.Path(os.environ["NEWS_LOGS"])
+          def read(name):
+              return re.sub(r"\x1b\[[0-9;]*m", "", (root/name).read_text(encoding="utf-8-sig", errors="replace"))
+          listed = re.findall(r"(?m)^([\w.]+)/(test\w+)\s*$", read("list.log"))
+          assert len(listed) == len(set(listed)) == 169, ("missing or duplicate tests", listed)
+          assert collections.Counter(c.split(".")[0] for c,m in listed) == {"NewsRulesTests": 113, "NewsUITests": 56}, listed
+          executed = re.findall(r"""Test Case ['"](?:-\[)?([\w.]+)[. ](test\w+)\]?['"] (passed|failed|skipped)\b""", read("run.log"))
+          assert len(executed) == 169, ("execution count mismatch", executed)
+          names = lambda pairs: collections.Counter((c.rsplit(".", 1)[-1], m) for c,m in pairs)
+          assert names(listed) == names((c,m) for c,m,_ in executed), ("execution identity mismatch", executed)
+          failed = [(c,m,s) for c,m,s in executed if s != "passed"]
+          evidence = re.findall(r"budget trial (\d+) measured (\d+) pending (\d+) reportedMs ([\d.eE+-]+) actualMs ([\d.eE+-]+) coarseDeltaAtRow4 ([\d.eE+-]+)", read("run.log"))
+          print("actual native budget trial count", len(evidence), evidence)
+          assert len(evidence) == 12, "Did not execute all independent timing trials"
+          witness = [e for e in evidence if int(e[1]) > 4 and float(e[4]) >= 8.0 and abs(float(e[5])) < 0.0001]
+          assert witness, "INCONCLUSIVE: no native coarse-clock budget overrun witnessed"
+          assert len(failed) == 1 and failed[0][1:] == ("testShadowPreparationUsesItsSixMillisecondBudget", "failed"), ("baseline not isolated", failed)
+          assert int(os.environ["NEWS_TEST_CODE"]) != 0, "XCTest did not report expected failure"
+          print("Baseline confirmed: 168/169 XCTest methods passed, one new diagnostic failed with measured extra rows and unchanged native coarse clock through row 4, no skips.")
+          '@
+          $verify | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git diff --exit-code -- tools/lint-linux.baseline.json tools/test-linux-packages.json packages/NewsUI/Sources packages/NewsUI/Package.swift
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
