@@ -16,7 +16,7 @@ jobs:
           set -euo pipefail
           sw_vers
           uname -m
-          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          sudo xcode-select --switch /Applications/Xcode_26.6.app
           xcodebuild -version
           swift --version
           git init -q loom-baseline
